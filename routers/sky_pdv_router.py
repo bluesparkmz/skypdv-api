@@ -45,13 +45,46 @@ def push_offline_events(
     terminal = controller.get_terminal_required(db, current_user.id)
     controller.require_terminal_permission(db, terminal.id, current_user.id, "can_sell")
     accepted = []
+    product_mappings = {}
     for event in request.events:
+        if event.event_type == "product.created":
+            payload = event.payload
+            product = db.query(PDVProduct).filter(
+                PDVProduct.terminal_id == terminal.id,
+                PDVProduct.name == payload.get("name"),
+            ).first()
+            if not product:
+                product_data = schemas.PDVProductCreate(
+                    name=payload.get("name"),
+                    sku=payload.get("sku"),
+                    barcode=payload.get("barcode"),
+                    description=payload.get("description"),
+                    category=payload.get("category"),
+                    cost_price=payload.get("cost_price", 0),
+                    price=payload.get("price", 0),
+                    promotional_price=payload.get("promotional_price"),
+                    image=payload.get("image"),
+                    emoji=payload.get("emoji"),
+                    is_fastfood=payload.get("is_fastfood", False),
+                    track_stock=payload.get("track_stock", True),
+                    allow_decimal_quantity=payload.get("allow_decimal_quantity", False),
+                    initial_stock=payload.get("initial_stock", 0),
+                    initial_stock_location=payload.get("initial_stock_location", "balcao"),
+                )
+                product = controller.create_product(db, product_data, terminal.id)
+            product_mappings[str(payload.get("local_product_id"))] = product.id
+            accepted.append(event.operation_id)
+            continue
         if event.event_type == "cash_register.opened":
             marker = f"offline_operation:{event.operation_id}"
             existing = db.query(PDVCashRegister).filter(PDVCashRegister.terminal_id == terminal.id, PDVCashRegister.notes.contains(marker)).first()
             if not existing:
-                db.add(PDVCashRegister(terminal_id=terminal.id, user_id=current_user.id, opening_amount=event.payload.get("opening_amount", 0), notes=marker))
-                db.flush()
+                # O operador pode ter aberto o caixa no Cloud antes da fila
+                # offline chegar. Não criar um segundo caixa aberto.
+                current_open = controller.get_current_register(db, terminal.id, user_id=current_user.id)
+                if not current_open:
+                    db.add(PDVCashRegister(terminal_id=terminal.id, user_id=current_user.id, opening_amount=event.payload.get("opening_amount", 0), notes=marker))
+                    db.flush()
             accepted.append(event.operation_id)
             continue
         if event.event_type == "cash_register.closed":
@@ -103,7 +136,8 @@ def push_offline_events(
         )
         controller.create_sale(db, sale_data, terminal.id, current_user.id)
         accepted.append(event.operation_id)
-    return {"accepted_operation_ids": accepted}
+    db.commit()
+    return {"accepted_operation_ids": accepted, "product_mappings": product_mappings}
 
 
 @router.get("/config")
