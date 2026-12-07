@@ -156,7 +156,16 @@ def push_offline_events(
                 )
                 product = controller.create_product(db, product_data, terminal.id)
             items.append({"product_id": product.id, "quantity": item["quantity"], "unit_price": item.get("unit_price"), "discount_amount": item.get("discount_amount", 0)})
-        payment = db.query(PDVPaymentMethod).filter(PDVPaymentMethod.terminal_id == terminal.id, PDVPaymentMethod.name == payload.get("payment_method"), PDVPaymentMethod.is_active.is_(True)).first()
+        payment_name = " ".join(str(payload.get("payment_method") or "cash").split()).casefold()
+        payment_candidates = db.query(PDVPaymentMethod).filter(
+            PDVPaymentMethod.terminal_id == terminal.id,
+            PDVPaymentMethod.is_active.is_(True),
+        ).all()
+        payment = next(
+            (candidate for candidate in payment_candidates
+             if " ".join(str(candidate.name or "").split()).casefold() == payment_name),
+            None,
+        )
         sale_data = schemas.PDVSaleCreate(
             items=items,
             payment_method_id=payment.id if payment else None,
