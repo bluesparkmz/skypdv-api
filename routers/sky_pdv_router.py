@@ -49,10 +49,14 @@ def push_offline_events(
     for event in request.events:
         if event.event_type == "product.created":
             payload = event.payload
+            wanted_name = " ".join(str(payload.get("name") or "").split()).casefold()
             product = db.query(PDVProduct).filter(
                 PDVProduct.terminal_id == terminal.id,
-                PDVProduct.name == payload.get("name"),
-            ).first()
+            ).all()
+            product = next(
+                (item for item in product if " ".join(str(item.name or "").split()).casefold() == wanted_name),
+                None,
+            )
             if not product:
                 product_data = schemas.PDVProductCreate(
                     name=payload.get("name"),
