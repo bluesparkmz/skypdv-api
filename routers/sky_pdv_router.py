@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func, or_
 from typing import List, Optional
 from datetime import datetime, timedelta
+from decimal import Decimal
 from pydantic import BaseModel
 import io
 
@@ -156,6 +157,27 @@ def push_offline_events(
                 )
                 product = controller.create_product(db, product_data, terminal.id)
             items.append({"product_id": product.id, "quantity": item["quantity"], "unit_price": item.get("unit_price"), "discount_amount": item.get("discount_amount", 0)})
+            requested = Decimal(str(item.get("quantity") or 0))
+            inventory = controller.get_primary_inventory(db, product.id, terminal.id, create_if_missing=True)
+            available = Decimal(str(inventory.quantity or 0))
+            if product.track_stock and available < requested:
+                # A venda offline já aconteceu. Reconciliamos a diferença
+                # como ajuste auditável para que a venda não seja perdida por
+                # causa de um estoque Cloud desatualizado.
+                deficit = requested - available
+                before = available
+                inventory.quantity = available + deficit
+                db.add(PDVStockMovement(
+                    product_id=product.id,
+                    terminal_id=terminal.id,
+                    movement_type=MovementType.IN,
+                    quantity=deficit,
+                    quantity_before=before,
+                    quantity_after=inventory.quantity,
+                    reference="offline_sync_stock_reconciliation",
+                    notes=f"Ajuste automático para venda offline {event.operation_id}",
+                    created_by=current_user.id,
+                ))
         payment_name = " ".join(str(payload.get("payment_method") or "cash").split()).casefold()
         payment_candidates = db.query(PDVPaymentMethod).filter(
             PDVPaymentMethod.terminal_id == terminal.id,
@@ -166,10 +188,22 @@ def push_offline_events(
              if " ".join(str(candidate.name or "").split()).casefold() == payment_name),
             None,
         )
+        if payment is None:
+            # O método também pode ter sido criado/renomeado offline. O nome
+            # recebido é a referência; criaremos o método Cloud se necessário.
+            payment = PDVPaymentMethod(
+                terminal_id=terminal.id,
+                name=str(payload.get("payment_method") or "cash").strip(),
+                is_active=True,
+            )
+            db.add(payment)
+            db.flush()
         sale_data = schemas.PDVSaleCreate(
             items=items,
-            payment_method_id=payment.id if payment else None,
-            payment_method=payload.get("payment_method"),
+            # Nunca reutilizar IDs vindos do Local. O controller resolve pelo
+            # nome e grava o ID pertencente exclusivamente ao Cloud.
+            payment_method_id=None,
+            payment_method=payment.name,
             amount_paid=payload.get("amount_paid"),
             customer_name=payload.get("customer_name"),
             customer_phone=payload.get("customer_phone"),
