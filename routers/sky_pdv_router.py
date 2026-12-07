@@ -120,17 +120,27 @@ def push_offline_events(
         items = []
         for item in payload.get("items", []):
             product = None
-            external_id = item.get("external_product_id")
-            if external_id:
-                product = db.query(PDVProduct).filter(PDVProduct.terminal_id == terminal.id, PDVProduct.id == external_id).first()
-            if not product:
-                wanted_name = " ".join(str(item.get("name") or "").split()).casefold()
-                candidates = db.query(PDVProduct).filter(PDVProduct.terminal_id == terminal.id).all()
+            # O nome é a identidade de recuperação. O ID local/antigo pode
+            # apontar para outro cadastro ou ter sido apagado no Cloud.
+            wanted_name = " ".join(str(item.get("name") or "").split()).casefold()
+            if wanted_name:
+                candidates = db.query(PDVProduct).filter(
+                    PDVProduct.terminal_id == terminal.id,
+                    PDVProduct.is_active.is_(True),
+                ).all()
                 product = next(
                     (candidate for candidate in candidates
                      if " ".join(str(candidate.name or "").split()).casefold() == wanted_name),
                     None,
                 )
+            if not product:
+                external_id = item.get("external_product_id")
+                if external_id:
+                    product = db.query(PDVProduct).filter(
+                        PDVProduct.terminal_id == terminal.id,
+                        PDVProduct.id == external_id,
+                        PDVProduct.is_active.is_(True),
+                    ).first()
             if not product:
                 # O produto pode ter sido criado offline e o evento de criação
                 # já ter sido marcado como enviado. Se ele foi removido no
