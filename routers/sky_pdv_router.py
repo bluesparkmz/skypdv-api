@@ -25,6 +25,87 @@ router = APIRouter(
 )
 
 
+class SyncEvent(BaseModel):
+    operation_id: str
+    event_type: str
+    payload: dict
+
+
+class SyncPushRequest(BaseModel):
+    events: List[SyncEvent]
+
+
+@router.post("/sync/push")
+def push_offline_events(
+    request: SyncPushRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Recebe eventos locais e aplica vendas offline sem duplicação."""
+    terminal = controller.get_terminal_required(db, current_user.id)
+    controller.require_terminal_permission(db, terminal.id, current_user.id, "can_sell")
+    accepted = []
+    for event in request.events:
+        if event.event_type == "cash_register.opened":
+            marker = f"offline_operation:{event.operation_id}"
+            existing = db.query(PDVCashRegister).filter(PDVCashRegister.terminal_id == terminal.id, PDVCashRegister.notes.contains(marker)).first()
+            if not existing:
+                db.add(PDVCashRegister(terminal_id=terminal.id, user_id=current_user.id, opening_amount=event.payload.get("opening_amount", 0), notes=marker))
+                db.flush()
+            accepted.append(event.operation_id)
+            continue
+        if event.event_type == "cash_register.closed":
+            register = controller.get_current_register(db, terminal.id, user_id=current_user.id)
+            if register:
+                register.closing_amount = event.payload.get("closing_amount", 0)
+                register.expected_amount = (register.opening_amount or 0) + (register.total_sales or 0) - (register.total_withdrawals or 0)
+                register.difference = register.closing_amount - register.expected_amount
+                register.closed_at = datetime.utcnow()
+                register.status = "closed"
+            accepted.append(event.operation_id)
+            continue
+        if event.event_type != "sale.created":
+            continue
+        marker = f"offline_operation:{event.operation_id}"
+        existing = db.query(PDVSale).filter(
+            PDVSale.terminal_id == terminal.id,
+            PDVSale.notes.contains(marker),
+        ).first()
+        if existing:
+            accepted.append(event.operation_id)
+            continue
+        payload = event.payload
+        register = controller.get_current_register(db, terminal.id, user_id=current_user.id)
+        if not register:
+            register = PDVCashRegister(terminal_id=terminal.id, user_id=current_user.id, opening_amount=0)
+            db.add(register)
+            db.flush()
+        items = []
+        for item in payload.get("items", []):
+            product = None
+            external_id = item.get("external_product_id")
+            if external_id:
+                product = db.query(PDVProduct).filter(PDVProduct.terminal_id == terminal.id, PDVProduct.id == external_id).first()
+            if not product:
+                product = db.query(PDVProduct).filter(PDVProduct.terminal_id == terminal.id, PDVProduct.name == item.get("name")).first()
+            if not product:
+                raise HTTPException(409, f"Produto offline nÃ£o encontrado no Cloud: {item.get('name')}")
+            items.append({"product_id": product.id, "quantity": item["quantity"], "unit_price": item.get("unit_price"), "discount_amount": item.get("discount_amount", 0)})
+        payment = db.query(PDVPaymentMethod).filter(PDVPaymentMethod.terminal_id == terminal.id, PDVPaymentMethod.name == payload.get("payment_method"), PDVPaymentMethod.is_active.is_(True)).first()
+        sale_data = schemas.PDVSaleCreate(
+            items=items,
+            payment_method_id=payment.id if payment else None,
+            payment_method=payload.get("payment_method"),
+            amount_paid=payload.get("amount_paid"),
+            customer_name=payload.get("customer_name"),
+            customer_phone=payload.get("customer_phone"),
+            notes=marker,
+        )
+        controller.create_sale(db, sale_data, terminal.id, current_user.id)
+        accepted.append(event.operation_id)
+    return {"accepted_operation_ids": accepted}
+
+
 @router.get("/config")
 def get_config():
     """Retorna configurações simples do SkyPDV (flags habilitadas via env)."""
