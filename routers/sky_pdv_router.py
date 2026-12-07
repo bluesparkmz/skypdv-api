@@ -124,9 +124,27 @@ def push_offline_events(
             if external_id:
                 product = db.query(PDVProduct).filter(PDVProduct.terminal_id == terminal.id, PDVProduct.id == external_id).first()
             if not product:
-                product = db.query(PDVProduct).filter(PDVProduct.terminal_id == terminal.id, PDVProduct.name == item.get("name")).first()
+                wanted_name = " ".join(str(item.get("name") or "").split()).casefold()
+                candidates = db.query(PDVProduct).filter(PDVProduct.terminal_id == terminal.id).all()
+                product = next(
+                    (candidate for candidate in candidates
+                     if " ".join(str(candidate.name or "").split()).casefold() == wanted_name),
+                    None,
+                )
             if not product:
-                raise HTTPException(409, f"Produto offline nÃ£o encontrado no Cloud: {item.get('name')}")
+                # O produto pode ter sido criado offline e o evento de criação
+                # já ter sido marcado como enviado. Se ele foi removido no
+                # Cloud depois disso, recriamos o cadastro pela venda.
+                quantity = item.get("quantity", 0)
+                product_data = schemas.PDVProductCreate(
+                    name=item.get("name") or "Produto offline",
+                    price=item.get("unit_price") or 0,
+                    cost_price=0,
+                    track_stock=True,
+                    initial_stock=quantity,
+                    initial_stock_location="balcao",
+                )
+                product = controller.create_product(db, product_data, terminal.id)
             items.append({"product_id": product.id, "quantity": item["quantity"], "unit_price": item.get("unit_price"), "discount_amount": item.get("discount_amount", 0)})
         payment = db.query(PDVPaymentMethod).filter(PDVPaymentMethod.terminal_id == terminal.id, PDVPaymentMethod.name == payload.get("payment_method"), PDVPaymentMethod.is_active.is_(True)).first()
         sale_data = schemas.PDVSaleCreate(
