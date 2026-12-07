@@ -46,6 +46,7 @@ def push_offline_events(
     terminal = controller.get_terminal_required(db, current_user.id)
     controller.require_terminal_permission(db, terminal.id, current_user.id, "can_sell")
     accepted = []
+    remote_sale_ids = {}
     product_mappings = {}
     for event in request.events:
         if event.event_type == "product.created":
@@ -111,6 +112,7 @@ def push_offline_events(
         ).first()
         if existing:
             accepted.append(event.operation_id)
+            remote_sale_ids[event.operation_id] = existing.id
             continue
         payload = event.payload
         register = controller.get_current_register(db, terminal.id, user_id=current_user.id)
@@ -209,10 +211,15 @@ def push_offline_events(
             customer_phone=payload.get("customer_phone"),
             notes=marker,
         )
-        controller.create_sale(db, sale_data, terminal.id, current_user.id)
+        created_sale = controller.create_sale(db, sale_data, terminal.id, current_user.id)
         accepted.append(event.operation_id)
+        remote_sale_ids[event.operation_id] = created_sale.id
     db.commit()
-    return {"accepted_operation_ids": accepted, "product_mappings": product_mappings}
+    return {
+        "accepted_operation_ids": accepted,
+        "product_mappings": product_mappings,
+        "remote_sale_ids": remote_sale_ids,
+    }
 
 
 @router.get("/config")
