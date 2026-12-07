@@ -11,7 +11,7 @@ import io
 
 from database import get_db
 from auth import get_current_user
-from models import User, PDVStockMovement, MovementType, PDVSale, PDVSaleItem, PDVProduct, PDVInventory, PDVSupplier, PDVTerminal, PDVCashRegister, FastFoodRestaurant, PDVPaymentMethod
+from models import User, PDVStockMovement, MovementType, PDVSale, PDVSaleItem, PDVProduct, PDVInventory, PDVSupplier, PDVTerminal, PDVCashRegister, FastFoodRestaurant, PDVPaymentMethod, PDVService, PDVServiceOrder
 import schemas
 from controllers import controller
 import openpyxl
@@ -101,6 +101,52 @@ def push_offline_events(
                 register.difference = register.closing_amount - register.expected_amount
                 register.closed_at = datetime.utcnow()
                 register.status = "closed"
+            accepted.append(event.operation_id)
+            continue
+        if event.event_type == "service.created":
+            payload = event.payload
+            wanted_name = " ".join(str(payload.get("name") or "").split()).casefold()
+            services = db.query(PDVService).filter(PDVService.terminal_id == terminal.id).all()
+            service = next((item for item in services if " ".join(str(item.name or "").split()).casefold() == wanted_name), None)
+            if not service:
+                service = controller.create_service(db, schemas.PDVServiceCreate(name=payload.get("name"), price=payload.get("price", 0)), terminal.id, current_user.id)
+            accepted.append(event.operation_id)
+            continue
+        if event.event_type == "service.updated":
+            payload = event.payload
+            wanted_name = " ".join(str(payload.get("name") or "").split()).casefold()
+            service = next((item for item in db.query(PDVService).filter(PDVService.terminal_id == terminal.id).all() if " ".join(str(item.name or "").split()).casefold() == wanted_name), None)
+            if service:
+                service.price = payload.get("price", service.price)
+                service.is_active = payload.get("is_active", service.is_active)
+                service.updated_at = datetime.utcnow()
+            accepted.append(event.operation_id)
+            continue
+        if event.event_type == "service.order.created":
+            payload = event.payload
+            marker = f"offline_operation:{event.operation_id}"
+            existing = db.query(PDVServiceOrder).filter(PDVServiceOrder.terminal_id == terminal.id, PDVServiceOrder.notes.contains(marker)).first()
+            if existing:
+                accepted.append(event.operation_id)
+                continue
+            wanted_name = " ".join(str(payload.get("service_name") or "").split()).casefold()
+            service = next((item for item in db.query(PDVService).filter(PDVService.terminal_id == terminal.id).all() if " ".join(str(item.name or "").split()).casefold() == wanted_name), None)
+            if not service:
+                service = controller.create_service(db, schemas.PDVServiceCreate(name=payload.get("service_name") or "Serviço offline", price=payload.get("service_price", 0)), terminal.id, current_user.id)
+            payment_name = " ".join(str(payload.get("payment_method") or "cash").split()).casefold()
+            payment = next((item for item in db.query(PDVPaymentMethod).filter(PDVPaymentMethod.terminal_id == terminal.id, PDVPaymentMethod.is_active.is_(True)).all() if " ".join(str(item.name or "").split()).casefold() == payment_name), None)
+            if not payment:
+                payment = PDVPaymentMethod(terminal_id=terminal.id, name=str(payload.get("payment_method") or "cash"), is_active=True)
+                db.add(payment); db.flush()
+            if not controller.get_current_register(db, terminal.id, user_id=current_user.id):
+                db.add(PDVCashRegister(terminal_id=terminal.id, user_id=current_user.id, opening_amount=0, notes=marker))
+                db.flush()
+            order_data = schemas.PDVServiceOrderCreate(
+                service_id=service.id, quantity=payload.get("quantity", 1), discount_amount=payload.get("discount_amount", 0),
+                customer_name=payload.get("customer_name"), customer_phone=payload.get("customer_phone"),
+                payment_method_id=payment.id, amount_paid=payload.get("amount_paid"), notes=marker,
+            )
+            controller.create_service_order(db, terminal.id, current_user.id, order_data)
             accepted.append(event.operation_id)
             continue
         if event.event_type != "sale.created":
