@@ -18,6 +18,7 @@ from auth import get_current_user
 from controllers import controller
 from database import get_db
 from models import PDVProduct, User
+from realtime import terminal_realtime
 import schemas
 
 
@@ -259,7 +260,7 @@ def download_category_products_csv(
 
 
 @router.post("/categories-list", response_model=schemas.PDVCategory)
-def create_category(
+async def create_category(
     category: schemas.PDVCategoryCreate,
     is_global: bool = False,
     db: Session = Depends(get_db),
@@ -267,7 +268,9 @@ def create_category(
 ):
     """Criar nova categoria."""
     terminal = controller.get_terminal_required(db, current_user.id)
-    return controller.create_category(db, category, terminal.id, current_user.id, is_global)
+    result = controller.create_category(db, category, terminal.id, current_user.id, is_global)
+    await terminal_realtime.changed(terminal.id, "category")
+    return result
 
 
 @router.post("/categories-list/{category_id}/adopt", response_model=schemas.PDVCategory)
@@ -283,7 +286,7 @@ def adopt_category(
 
 @router.patch("/categories-list/{category_id}", response_model=schemas.PDVCategory)
 @router.put("/categories-list/{category_id}", response_model=schemas.PDVCategory)
-def update_category(
+async def update_category(
     category_id: int,
     updates: schemas.PDVCategoryUpdate,
     db: Session = Depends(get_db),
@@ -291,7 +294,9 @@ def update_category(
 ):
     """Atualizar categoria."""
     terminal = controller.get_terminal_required(db, current_user.id)
-    return controller.update_category(db, category_id, updates, terminal.id)
+    result = controller.update_category(db, category_id, updates, terminal.id)
+    await terminal_realtime.changed(terminal.id, "category")
+    return result
 
 
 @router.delete("/categories-list/{category_id}")

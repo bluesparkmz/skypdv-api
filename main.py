@@ -22,6 +22,7 @@ from routers.sky_pdv_router import router as sky_pdv_router
 from routers.manager import router as manager_router
 from routers.methods._payment import router as payment_methods_router
 from controllers import controller
+from routers.realtime import router as realtime_router
 import schemas
 
 import models  # noqa: F401
@@ -325,6 +326,7 @@ app.include_router(categories_router)
 app.include_router(payment_methods_router)
 app.include_router(sky_pdv_router)
 app.include_router(manager_router)
+app.include_router(realtime_router)
 
 
 @app.post("/manager/billing/skywallet/webhook")

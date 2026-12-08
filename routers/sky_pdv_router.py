@@ -69,10 +69,13 @@ def push_offline_events(
             product = db.query(PDVProduct).filter(
                 PDVProduct.terminal_id == terminal.id,
             ).all()
-            product = next(
-                (item for item in product if " ".join(str(item.name or "").split()).casefold() == wanted_name),
-                None,
-            )
+            wanted_sku = str(payload.get("sku") or "").strip().casefold()
+            wanted_barcode = str(payload.get("barcode") or "").strip().casefold()
+            product = next((item for item in product if wanted_sku and str(item.sku or "").strip().casefold() == wanted_sku), None)
+            if product is None:
+                product = next((item for item in db.query(PDVProduct).filter(PDVProduct.terminal_id == terminal.id).all() if wanted_barcode and str(item.barcode or "").strip().casefold() == wanted_barcode), None)
+            if product is None:
+                product = next((item for item in db.query(PDVProduct).filter(PDVProduct.terminal_id == terminal.id).all() if " ".join(str(item.name or "").split()).casefold() == wanted_name), None)
             if not product:
                 product_data = schemas.PDVProductCreate(
                     name=payload.get("name"),
