@@ -49,6 +49,20 @@ def push_offline_events(
     remote_sale_ids = {}
     product_mappings = {}
     for event in request.events:
+        if event.event_type == "category.upserted":
+            payload = event.payload
+            name = " ".join(str(payload.get("name") or "").split())
+            category = next((item for item in controller.get_categories_list(db, terminal.id) if item.name.casefold() == name.casefold()), None)
+            if category:
+                category.description = payload.get("description")
+                category.icon = payload.get("icon")
+                category.color = payload.get("color")
+                category.is_active = payload.get("is_active", True)
+                db.commit()
+            else:
+                controller.create_category(db, schemas.PDVCategoryCreate(**payload), terminal.id, current_user.id)
+            accepted.append(event.operation_id)
+            continue
         if event.event_type == "product.created":
             payload = event.payload
             wanted_name = " ".join(str(payload.get("name") or "").split()).casefold()
@@ -78,6 +92,11 @@ def push_offline_events(
                     initial_stock_location=payload.get("initial_stock_location", "balcao"),
                 )
                 product = controller.create_product(db, product_data, terminal.id)
+            else:
+                for field in ("sku", "barcode", "description", "category", "cost_price", "price", "promotional_price", "image", "emoji", "is_fastfood", "track_stock", "allow_decimal_quantity"):
+                    if field in payload:
+                        setattr(product, field, payload.get(field))
+                db.commit()
             product_mappings[str(payload.get("local_product_id"))] = product.id
             accepted.append(event.operation_id)
             continue
