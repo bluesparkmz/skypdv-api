@@ -107,12 +107,16 @@ def list_categories(
 
 @router.get("/categories-list", response_model=List[schemas.PDVCategory])
 def list_categories_full(
+    updated_since: Optional[datetime] = Query(None, description="Retornar apenas categorias alteradas desde esta data"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """Listar categorias cadastradas com totais dos produtos disponiveis."""
     terminal = controller.get_terminal_required(db, current_user.id)
-    return controller.get_categories_list(db, terminal.id)
+    categories = controller.get_categories_list(db, terminal.id)
+    if updated_since is None:
+        return categories
+    return [category for category in categories if category.updated_at and category.updated_at >= updated_since]
 
 
 @router.get("/categories/products.pdf")

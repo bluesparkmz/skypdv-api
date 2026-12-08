@@ -531,6 +531,7 @@ def list_products(
     is_fastfood: Optional[bool] = None,
     skip: int = 0,
     limit: int = 100,
+    updated_since: Optional[datetime] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -542,6 +543,7 @@ def list_products(
         category=category, 
         source_type=source_type,
         is_fastfood=is_fastfood,
+        updated_since=updated_since,
         limit=limit,
         skip=skip
     )

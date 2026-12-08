@@ -865,9 +865,13 @@ def get_products(
     is_fastfood: bool = None,
     supplier_id: int = None,
     limit: int = 100,
-    skip: int = 0
+    skip: int = 0,
+    updated_since: datetime = None
 ):
     query = db.query(PDVProduct).filter(PDVProduct.terminal_id == terminal_id, PDVProduct.is_active == True)
+
+    if updated_since:
+        query = query.filter(PDVProduct.updated_at >= updated_since)
     
     if search:
         query = query.filter(or_(
