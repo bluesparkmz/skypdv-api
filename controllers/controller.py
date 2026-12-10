@@ -11,7 +11,7 @@ import unicodedata
 from urllib.request import urlopen
 from urllib.parse import urlparse
 from sqlalchemy.orm import Session
-from sqlalchemy import func, desc, or_
+from sqlalchemy import case, func, desc, or_
 from fastapi import HTTPException, status, UploadFile
 from PIL import Image as PILImage
 
@@ -2697,23 +2697,32 @@ def get_sales_summary(db: Session, terminal_id: int, start_date: datetime, end_d
     if user_id is not None:
         base_filters.append(PDVSale.created_by == user_id)
     
-    # Vendas concluÃ­das
-    sales_query = db.query(PDVSale).filter(
-        *base_filters,
-        PDVSale.status == "completed"
-    ).all()
-    
-    # Vendas anuladas
-    voided_query = db.query(PDVSale).filter(
-        *base_filters,
-        PDVSale.status == "voided"
-    ).all()
-    
-    total_sales = len(sales_query)
-    total_revenue = sum(s.total for s in sales_query) if sales_query else Decimal("0.00")
-    
-    # Calcular Custo Total e Lucro (Join com PDVProduct para pegar cost_price atual)
-    # Nota: No futuro seria melhor salvar o cost_price no PDVSaleItem no momento da venda.
+    # Agregar no banco evita carregar milhares de vendas e itens para a memória
+    # apenas para montar os totais do relatório.
+    completed_filters = [*base_filters, PDVSale.status == "completed"]
+    payment_name = func.lower(PDVSale.payment_method)
+    aggregate = db.query(
+        func.count(PDVSale.id).label("total_sales"),
+        func.coalesce(func.sum(PDVSale.total), 0).label("total_revenue"),
+        func.coalesce(func.sum(PDVSale.discount_amount), 0).label("sale_discounts"),
+        func.coalesce(func.sum(PDVSale.tax_amount), 0).label("total_taxes"),
+        func.coalesce(func.sum(case((payment_name.in_(["cash", "dinheiro"]), PDVSale.total), else_=0)), 0).label("cash_sales"),
+        func.coalesce(func.sum(case((payment_name.in_(["card", "cartao", "cartão"]), PDVSale.total), else_=0)), 0).label("card_sales"),
+        func.coalesce(func.sum(case((payment_name == "skywallet", PDVSale.total), else_=0)), 0).label("skywallet_sales"),
+        func.coalesce(func.sum(case((payment_name.in_(["mpesa", "m-pesa"]), PDVSale.total), else_=0)), 0).label("mpesa_sales"),
+        func.coalesce(func.sum(case((payment_name == "mixed", PDVSale.total), else_=0)), 0).label("mixed_sales"),
+    ).filter(*completed_filters).first()
+
+    voided = db.query(
+        func.count(PDVSale.id),
+        func.coalesce(func.sum(PDVSale.total), 0),
+    ).filter(*base_filters, PDVSale.status == "voided").first()
+
+    total_sales = int(aggregate.total_sales or 0)
+    total_revenue = aggregate.total_revenue or Decimal("0.00")
+
+    # Calcular custo total com um único JOIN agregado. O custo continua a usar
+    # o custo atual do produto, preservando o comportamento anterior.
     items_info_query = db.query(
         func.sum(PDVSaleItem.quantity * PDVProduct.cost_price).label("total_cost"),
         func.sum(PDVSaleItem.quantity).label("total_qty"),
@@ -2733,19 +2742,6 @@ def get_sales_summary(db: Session, terminal_id: int, start_date: datetime, end_d
     total_cost = items_info.total_cost or Decimal("0.00")
     total_items = items_info.total_qty or 0
     
-    # Mapeamento por pagamento
-    pm_sums = {
-        PaymentMethod.CASH: Decimal("0.00"),
-        PaymentMethod.CARD: Decimal("0.00"),
-        PaymentMethod.SKYWALLET: Decimal("0.00"),
-        PaymentMethod.MPESA: Decimal("0.00"),
-        PaymentMethod.MIXED: Decimal("0.00"),
-    }
-    
-    for s in sales_query:
-        if s.payment_method in pm_sums:
-            pm_sums[s.payment_method] += s.total
-            
     return {
         "period_start": start_date,
         "period_end": end_date,
@@ -2755,15 +2751,15 @@ def get_sales_summary(db: Session, terminal_id: int, start_date: datetime, end_d
         "gross_profit": total_revenue - total_cost,
         "average_sale_value": total_revenue / total_sales if total_sales > 0 else Decimal("0.00"),
         "total_items_sold": int(total_items),
-        "total_discounts": sum(s.discount_amount for s in sales_query) + (items_info.total_item_discounts or 0),
-        "total_taxes": sum(s.tax_amount for s in sales_query) if sales_query else Decimal("0.00"),
-        "cash_sales": pm_sums[PaymentMethod.CASH],
-        "card_sales": pm_sums[PaymentMethod.CARD],
-        "skywallet_sales": pm_sums[PaymentMethod.SKYWALLET],
-        "mpesa_sales": pm_sums[PaymentMethod.MPESA],
-        "mixed_sales": pm_sums[PaymentMethod.MIXED],
-        "voided_sales": len(voided_query),
-        "voided_amount": sum(s.total for s in voided_query) if voided_query else Decimal("0.00")
+        "total_discounts": (aggregate.sale_discounts or 0) + (items_info.total_item_discounts or 0),
+        "total_taxes": aggregate.total_taxes or Decimal("0.00"),
+        "cash_sales": aggregate.cash_sales or Decimal("0.00"),
+        "card_sales": aggregate.card_sales or Decimal("0.00"),
+        "skywallet_sales": aggregate.skywallet_sales or Decimal("0.00"),
+        "mpesa_sales": aggregate.mpesa_sales or Decimal("0.00"),
+        "mixed_sales": aggregate.mixed_sales or Decimal("0.00"),
+        "voided_sales": int(voided[0] or 0),
+        "voided_amount": voided[1] or Decimal("0.00")
     }
 
 def get_periodic_report(db: Session, terminal_id: int, period: str, date_str: str, user_id: Optional[int] = None):

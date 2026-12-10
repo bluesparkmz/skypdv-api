@@ -11,13 +11,14 @@ import io
 
 from database import get_db
 from auth import get_current_user
-from models import User, PDVStockMovement, MovementType, PDVSale, PDVSaleItem, PDVProduct, PDVInventory, PDVSupplier, PDVTerminal, PDVCashRegister, FastFoodRestaurant, PDVPaymentMethod, PDVService, PDVServiceOrder
+from models import User, PDVStockMovement, MovementType, PDVSale, PDVSaleItem, PDVProduct, PDVInventory, PDVSupplier, PDVTerminal, PDVCashRegister, FastFoodRestaurant, PDVPaymentMethod, PDVService, PDVServiceOrder, PDVOutflow
 import schemas
 from controllers import controller
 import openpyxl
 from openpyxl.utils import get_column_letter
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from whatsapp_service import send_whatsapp_file, send_whatsapp_text
+from realtime import terminal_realtime
 
 # Criar router principal
 router = APIRouter(
@@ -48,6 +49,7 @@ def push_offline_events(
     accepted = []
     remote_sale_ids = {}
     product_mappings = {}
+    outflow_mappings = {}
     for event in request.events:
         if event.event_type == "category.upserted":
             payload = event.payload
@@ -169,6 +171,68 @@ def push_offline_events(
                 payment_method_id=payment.id, amount_paid=payload.get("amount_paid"), notes=marker,
             )
             controller.create_service_order(db, terminal.id, current_user.id, order_data)
+            accepted.append(event.operation_id)
+            continue
+        if event.event_type == "outflow.created":
+            payload = event.payload
+            marker = f"offline_operation:{event.operation_id}"
+            existing = db.query(PDVOutflow).filter(
+                PDVOutflow.terminal_id == terminal.id,
+                PDVOutflow.notes.contains(marker),
+            ).first()
+            if existing:
+                accepted.append(event.operation_id)
+                outflow_mappings[event.operation_id] = existing.id
+                continue
+
+            product_id = None
+            external_product_id = payload.get("external_product_id")
+            if external_product_id:
+                product = db.query(PDVProduct).filter(
+                    PDVProduct.id == external_product_id,
+                    PDVProduct.terminal_id == terminal.id,
+                    PDVProduct.is_active.is_(True),
+                ).first()
+                product_id = product.id if product else None
+            if product_id is None and payload.get("product_name"):
+                wanted_name = " ".join(str(payload["product_name"]).split()).casefold()
+                product = next(
+                    (candidate for candidate in db.query(PDVProduct).filter(
+                        PDVProduct.terminal_id == terminal.id,
+                        PDVProduct.is_active.is_(True),
+                    ).all() if " ".join(str(candidate.name or "").split()).casefold() == wanted_name),
+                    None,
+                )
+                product_id = product.id if product else None
+
+            notes = " ".join(part for part in (str(payload.get("notes") or "").strip(), marker) if part)
+            outflow_data = schemas.PDVOutflowCreate(
+                outflow_type=payload.get("outflow_type"),
+                reason=payload.get("reason") or "outro",
+                destination=payload.get("destination"),
+                title=payload.get("title"),
+                notes=notes,
+                product_id=product_id,
+                storage_location=payload.get("storage_location") or "balcao",
+                quantity=payload.get("quantity"),
+                amount=payload.get("amount"),
+            )
+            created_outflow = controller.create_outflow(db, outflow_data, terminal.id, current_user.id)
+            accepted.append(event.operation_id)
+            outflow_mappings[event.operation_id] = created_outflow.id
+            continue
+        if event.event_type == "outflow.cancelled":
+            marker_operation = event.payload.get("create_operation_id")
+            if not marker_operation:
+                marker_operation = event.payload.get("local_outflow_id")
+            marker = f"offline_operation:{marker_operation}"
+            existing = db.query(PDVOutflow).filter(
+                PDVOutflow.terminal_id == terminal.id,
+                PDVOutflow.notes.contains(marker),
+                PDVOutflow.is_active.is_(True),
+            ).first()
+            if existing:
+                controller.cancel_outflow(db, existing.id, terminal.id, current_user.id)
             accepted.append(event.operation_id)
             continue
         if event.event_type != "sale.created":
@@ -603,7 +667,7 @@ def get_category_sales_report(
     )
 
 @router.post("/products", response_model=schemas.PDVProduct)
-def create_product(
+async def create_product(
     product: schemas.PDVProductCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
@@ -611,7 +675,9 @@ def create_product(
     """Criar novo produto no PDV"""
     terminal = controller.get_terminal_required(db, current_user.id)
     controller.require_terminal_permission(db, terminal.id, current_user.id, "can_manage_products")
-    return controller.create_product(db, product, terminal.id)
+    created = controller.create_product(db, product, terminal.id)
+    await terminal_realtime.changed(terminal.id, "product")
+    return created
 
 
 @router.get("/products/catalog", response_model=List[schemas.PDVProduct])
@@ -637,14 +703,14 @@ def list_shared_products(
 
 
 @router.post("/products/adopt", response_model=schemas.PDVProduct)
-def adopt_shared_product(
+async def adopt_shared_product(
     payload: schemas.PDVProductAdopt,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     terminal = controller.get_terminal_required(db, current_user.id)
     controller.require_terminal_permission(db, terminal.id, current_user.id, "can_manage_products")
-    return controller.adopt_shared_product(
+    created = controller.adopt_shared_product(
         db,
         terminal.id,
         payload.source_product_id,
@@ -652,6 +718,8 @@ def adopt_shared_product(
         cost_price=payload.cost_price,
         initial_stock=payload.initial_stock,
     )
+    await terminal_realtime.changed(terminal.id, "product")
+    return created
 
 @router.post("/products/upload-image")
 async def upload_product_image(
@@ -685,7 +753,7 @@ def download_csv_template():
 
 
 @router.post("/products/import-csv")
-def bulk_import_products_csv(
+async def bulk_import_products_csv(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
@@ -696,7 +764,9 @@ def bulk_import_products_csv(
     """
     terminal = controller.get_terminal_required(db, current_user.id)
     controller.require_terminal_permission(db, terminal.id, current_user.id, "can_manage_products")
-    return controller.bulk_import_products_csv(db, file, terminal.id)
+    result = controller.bulk_import_products_csv(db, file, terminal.id)
+    await terminal_realtime.changed(terminal.id, "product")
+    return result
 
 
 @router.post("/invoice-assets/upload")
@@ -745,7 +815,7 @@ def get_product_stats(
 
 @router.patch("/products/{product_id}", response_model=schemas.PDVProduct)
 @router.put("/products/{product_id}", response_model=schemas.PDVProduct, include_in_schema=False)
-def update_product(
+async def update_product(
     product_id: int,
     updates: schemas.PDVProductUpdate,
     db: Session = Depends(get_db),
@@ -754,10 +824,12 @@ def update_product(
     """Atualizar produto"""
     terminal = controller.get_terminal_required(db, current_user.id)
     controller.require_terminal_permission(db, terminal.id, current_user.id, "can_manage_products")
-    return controller.update_product(db, product_id, updates, terminal.id)
+    updated = controller.update_product(db, product_id, updates, terminal.id)
+    await terminal_realtime.changed(terminal.id, "product")
+    return updated
 
 @router.put("/products/batch/fastfood", response_model=List[schemas.PDVProduct])
-def batch_update_fastfood_flag(
+async def batch_update_fastfood_flag(
     batch: schemas.PDVProductBatchFastFood,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
@@ -765,10 +837,12 @@ def batch_update_fastfood_flag(
     """Marcar/desmarcar produtos como FastFood em lote"""
     terminal = controller.get_terminal_required(db, current_user.id)
     controller.require_terminal_permission(db, terminal.id, current_user.id, "can_manage_products")
-    return controller.batch_update_fastfood_flag(db, batch.product_ids, batch.is_fastfood, terminal.id)
+    updated = controller.batch_update_fastfood_flag(db, batch.product_ids, batch.is_fastfood, terminal.id)
+    await terminal_realtime.changed(terminal.id, "product")
+    return updated
 
 @router.delete("/products/{product_id}")
-def delete_product(
+async def delete_product(
     product_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
@@ -776,7 +850,9 @@ def delete_product(
     """Desativar um produto (Marcar como inativo)"""
     terminal = controller.get_terminal_required(db, current_user.id)
     controller.require_terminal_permission(db, terminal.id, current_user.id, "can_manage_products")
-    return controller.delete_product(db, product_id, terminal.id)
+    result = controller.delete_product(db, product_id, terminal.id)
+    await terminal_realtime.changed(terminal.id, "product")
+    return result
 
 @router.get("/products/{product_id}/movements", response_model=List[schemas.PDVStockMovement])
 def list_stock_movements(

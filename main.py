@@ -144,6 +144,26 @@ def _ensure_outflow_schema():
         print(f"Outflow schema migration error: {exc}")
 
 
+def _ensure_report_indexes():
+    """Índices das consultas mais usadas pelos relatórios por período."""
+    statements = (
+        "CREATE INDEX IF NOT EXISTS ix_pdv_sales_terminal_status_created "
+        "ON pdv_sales (terminal_id, status, created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_pdv_sale_items_sale_product "
+        "ON pdv_sale_items (sale_id, product_id)",
+        "CREATE INDEX IF NOT EXISTS ix_pdv_outflows_terminal_active_created "
+        "ON pdv_outflows (terminal_id, is_active, created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_pdv_service_orders_terminal_status_created "
+        "ON pdv_service_orders (terminal_id, status, created_at)",
+    )
+    try:
+        with engine.begin() as conn:
+            for statement in statements:
+                conn.execute(text(statement))
+    except Exception as exc:
+        print(f"Report index migration error: {exc}")
+
+
 def _ensure_sale_payment_method_relation():
     """Keep sales compatible with company-defined payment method names."""
     try:
@@ -240,6 +260,7 @@ def start_cash_register_expiry_worker():
     _ensure_account_columns()
     _ensure_billing_parent_column()
     _ensure_outflow_schema()
+    _ensure_report_indexes()
     _ensure_sale_payment_method_relation()
     _ensure_service_payment_method_relation()
     db = SessionLocal()
