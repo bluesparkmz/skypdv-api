@@ -134,7 +134,12 @@ async def push_offline_events(
             services = db.query(PDVService).filter(PDVService.terminal_id == terminal.id).all()
             service = next((item for item in services if " ".join(str(item.name or "").split()).casefold() == wanted_name), None)
             if not service:
-                service = controller.create_service(db, schemas.PDVServiceCreate(name=payload.get("name"), price=payload.get("price", 0)), terminal.id, current_user.id)
+                service = controller.create_service(
+                    db,
+                    terminal.id,
+                    schemas.PDVServiceCreate(name=payload.get("name"), price=payload.get("price", 0)),
+                    user_id=current_user.id,
+                )
             accepted.append(event.operation_id)
             continue
         if event.event_type == "service.updated":
@@ -157,7 +162,15 @@ async def push_offline_events(
             wanted_name = " ".join(str(payload.get("service_name") or "").split()).casefold()
             service = next((item for item in db.query(PDVService).filter(PDVService.terminal_id == terminal.id).all() if " ".join(str(item.name or "").split()).casefold() == wanted_name), None)
             if not service:
-                service = controller.create_service(db, schemas.PDVServiceCreate(name=payload.get("service_name") or "Serviço offline", price=payload.get("service_price", 0)), terminal.id, current_user.id)
+                service = controller.create_service(
+                    db,
+                    terminal.id,
+                    schemas.PDVServiceCreate(
+                        name=payload.get("service_name") or "Serviço offline",
+                        price=payload.get("service_price", 0),
+                    ),
+                    user_id=current_user.id,
+                )
             payment_name = " ".join(str(payload.get("payment_method") or "cash").split()).casefold()
             payment = next((item for item in db.query(PDVPaymentMethod).filter(PDVPaymentMethod.terminal_id == terminal.id, PDVPaymentMethod.is_active.is_(True)).all() if " ".join(str(item.name or "").split()).casefold() == payment_name), None)
             if not payment:
