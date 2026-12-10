@@ -38,7 +38,7 @@ class SyncPushRequest(BaseModel):
 
 
 @router.post("/sync/push")
-def push_offline_events(
+async def push_offline_events(
     request: SyncPushRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -50,6 +50,7 @@ def push_offline_events(
     remote_sale_ids = {}
     product_mappings = {}
     outflow_mappings = {}
+    outflow_changed = False
     for event in request.events:
         if event.event_type == "category.upserted":
             payload = event.payload
@@ -183,6 +184,7 @@ def push_offline_events(
             if existing:
                 accepted.append(event.operation_id)
                 outflow_mappings[event.operation_id] = existing.id
+                outflow_changed = True
                 continue
 
             product_id = None
@@ -220,6 +222,7 @@ def push_offline_events(
             created_outflow = controller.create_outflow(db, outflow_data, terminal.id, current_user.id)
             accepted.append(event.operation_id)
             outflow_mappings[event.operation_id] = created_outflow.id
+            outflow_changed = True
             continue
         if event.event_type == "outflow.cancelled":
             marker_operation = event.payload.get("create_operation_id")
@@ -233,6 +236,7 @@ def push_offline_events(
             ).first()
             if existing:
                 controller.cancel_outflow(db, existing.id, terminal.id, current_user.id)
+                outflow_changed = True
             accepted.append(event.operation_id)
             continue
         if event.event_type != "sale.created":
@@ -347,6 +351,8 @@ def push_offline_events(
         accepted.append(event.operation_id)
         remote_sale_ids[event.operation_id] = created_sale.id
     db.commit()
+    if outflow_changed:
+        await terminal_realtime.changed(terminal.id, "outflow")
     return {
         "accepted_operation_ids": accepted,
         "product_mappings": product_mappings,
@@ -1029,23 +1035,27 @@ def get_outflow_summary(
 
 
 @router.post("/outflows", response_model=schemas.PDVOutflow)
-def create_outflow(
+async def create_outflow(
     data: schemas.PDVOutflowCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     terminal = controller.get_terminal_required(db, current_user.id)
-    return controller.create_outflow(db, data, terminal.id, current_user.id)
+    result = controller.create_outflow(db, data, terminal.id, current_user.id)
+    await terminal_realtime.changed(terminal.id, "outflow")
+    return result
 
 
 @router.post("/outflows/{outflow_id}/cancel")
-def cancel_outflow(
+async def cancel_outflow(
     outflow_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     terminal = controller.get_terminal_required(db, current_user.id)
-    return controller.cancel_outflow(db, outflow_id, terminal.id, current_user.id)
+    result = controller.cancel_outflow(db, outflow_id, terminal.id, current_user.id)
+    await terminal_realtime.changed(terminal.id, "outflow")
+    return result
 
 
 @router.get("/outflows/report.pdf")
