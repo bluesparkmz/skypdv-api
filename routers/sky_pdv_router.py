@@ -3751,18 +3751,20 @@ def download_services_catalog_pdf(
 
 
 @router.post("/services", response_model=schemas.PDVServiceResponse)
-def create_service(
+async def create_service(
     data: schemas.PDVServiceCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     """Criar novo serviço no catálogo."""
     terminal = controller.get_terminal_required(db, current_user.id)
-    return controller.create_service(db, terminal.id, data, user_id=current_user.id)
+    result = controller.create_service(db, terminal.id, data, user_id=current_user.id)
+    await terminal_realtime.changed(terminal.id, "service")
+    return result
 
 
 @router.put("/services/{service_id}", response_model=schemas.PDVServiceResponse)
-def update_service(
+async def update_service(
     service_id: int,
     data: schemas.PDVServiceUpdate,
     db: Session = Depends(get_db),
@@ -3770,18 +3772,22 @@ def update_service(
 ):
     """Actualizar um serviço existente."""
     terminal = controller.get_terminal_required(db, current_user.id)
-    return controller.update_service(db, terminal.id, service_id, data)
+    result = controller.update_service(db, terminal.id, service_id, data)
+    await terminal_realtime.changed(terminal.id, "service")
+    return result
 
 
 @router.delete("/services/{service_id}")
-def delete_service(
+async def delete_service(
     service_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     """Desactivar um serviço."""
     terminal = controller.get_terminal_required(db, current_user.id)
-    return controller.delete_service(db, terminal.id, service_id)
+    result = controller.delete_service(db, terminal.id, service_id)
+    await terminal_realtime.changed(terminal.id, "service")
+    return result
 
 
 # ===================================================================
