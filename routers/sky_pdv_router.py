@@ -51,6 +51,8 @@ async def push_offline_events(
     product_mappings = {}
     outflow_mappings = {}
     outflow_changed = False
+    service_order_changed = False
+    payment_method_changed = False
     for event in request.events:
         if event.event_type == "category.upserted":
             payload = event.payload
@@ -142,6 +144,47 @@ async def push_offline_events(
                 )
             accepted.append(event.operation_id)
             continue
+        if event.event_type == "payment_method.created":
+            payload = event.payload
+            wanted_name = " ".join(str(payload.get("name") or "").split()).casefold()
+            method = next(
+                (item for item in db.query(PDVPaymentMethod).filter(PDVPaymentMethod.terminal_id == terminal.id).all()
+                 if " ".join(str(item.name or "").split()).casefold() == wanted_name),
+                None,
+            )
+            if method is None:
+                method = controller.create_payment_method(
+                    db,
+                    schemas.PDVPaymentMethodCreate(
+                        name=payload.get("name"),
+                        description=payload.get("description"),
+                        icon=payload.get("icon"),
+                    ),
+                    terminal.id,
+                    current_user.id,
+                )
+            method.description = payload.get("description", method.description)
+            method.icon = payload.get("icon", method.icon)
+            method.is_active = payload.get("is_active", True)
+            payment_method_changed = True
+            accepted.append(event.operation_id)
+            continue
+        if event.event_type == "payment_method.updated":
+            payload = event.payload
+            wanted_name = " ".join(str(payload.get("name") or "").split()).casefold()
+            method = next(
+                (item for item in db.query(PDVPaymentMethod).filter(PDVPaymentMethod.terminal_id == terminal.id).all()
+                 if " ".join(str(item.name or "").split()).casefold() == wanted_name),
+                None,
+            )
+            if method:
+                method.description = payload.get("description", method.description)
+                method.icon = payload.get("icon", method.icon)
+                method.is_active = payload.get("is_active", method.is_active)
+                method.updated_at = datetime.utcnow()
+            accepted.append(event.operation_id)
+            payment_method_changed = True
+            continue
         if event.event_type == "service.updated":
             payload = event.payload
             wanted_name = " ".join(str(payload.get("name") or "").split()).casefold()
@@ -185,6 +228,7 @@ async def push_offline_events(
                 payment_method_id=payment.id, amount_paid=payload.get("amount_paid"), notes=marker,
             )
             controller.create_service_order(db, terminal.id, current_user.id, order_data)
+            service_order_changed = True
             accepted.append(event.operation_id)
             continue
         if event.event_type == "outflow.created":
@@ -366,6 +410,10 @@ async def push_offline_events(
     db.commit()
     if outflow_changed:
         await terminal_realtime.changed(terminal.id, "outflow")
+    if service_order_changed:
+        await terminal_realtime.changed(terminal.id, "service_order")
+    if payment_method_changed:
+        await terminal_realtime.changed(terminal.id, "payment_method")
     return {
         "accepted_operation_ids": accepted,
         "product_mappings": product_mappings,
@@ -3808,14 +3856,16 @@ async def delete_service(
 # ===================================================================
 
 @router.post("/service-orders", response_model=schemas.PDVServiceOrderResponse)
-def create_service_order(
+async def create_service_order(
     data: schemas.PDVServiceOrderCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     """Registar um serviço prestado e debitar no caixa actual."""
     terminal = controller.get_terminal_required(db, current_user.id)
-    return controller.create_service_order(db, terminal.id, current_user.id, data)
+    result = controller.create_service_order(db, terminal.id, current_user.id, data)
+    await terminal_realtime.changed(terminal.id, "service_order")
+    return result
 
 
 @router.get("/service-orders", response_model=List[schemas.PDVServiceOrderResponse])
